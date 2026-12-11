@@ -1,14 +1,19 @@
 services:
-  # The Unified Service (API + Worker)
-  # This uses Render's 'Free Web Service' tier which doesn't require a card.
+  # Single free web service running the API + queue worker in one process
+  # (RUN_WORKER_IN_PROCESS=true). Postgres: Neon, Redis: Upstash, RabbitMQ: CloudAMQP.
   - type: web
     name: inventory-engine
-    runtime: node
-    buildCommand: npm install
-    startCommand: node index.js
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --no-access-log
+    healthCheckPath: /health
     envVars:
-      - key: PORT
-        value: 3000
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: RUN_WORKER_IN_PROCESS
+        value: "true"
+      - key: DB_SSL
+        value: require
       - key: DB_USER
         sync: false # Get from Neon.tech
       - key: DB_HOST
@@ -20,6 +25,8 @@ services:
       - key: DB_PORT
         value: 5432
       - key: REDIS_URL
-        sync: false # Get from Upstash
+        sync: false # Get from Upstash (rediss://...)
       - key: RABBITMQ_URL
         sync: false # Get from CloudAMQP
+      - key: ADMIN_API_KEY
+        sync: false # Optional: protects POST /api/stock and POST /api/products

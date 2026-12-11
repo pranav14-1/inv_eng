@@ -1,0 +1,11 @@
+.git
+.venv
+.env
+.env.*
+node_modules
+target
+k6
+k6.tar.gz
+bench
+tests
+__pycache__

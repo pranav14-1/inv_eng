@@ -1,4 +1,5 @@
-const API_BASE_URL = 'https://inv-eng.onrender.com'; // Leave empty for relative paths or set to your Render URL later
+// Same-origin when served by the API itself; the Vercel-hosted copy talks to Render.
+const API_BASE_URL = location.hostname.endsWith('.vercel.app') ? 'https://inv-eng.onrender.com' : '';
 const PRODUCT_ID = 1;
 const stockDisplay = document.getElementById('stockDisplay');
 const buyBtn = document.getElementById('buyBtn');
@@ -40,7 +41,31 @@ function updateConnectionStatus(isOnline) {
     }
 }
 
-function showExplanation(successes, soldOuts, errors, duration, initialStock, requestedBuyers) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function placeOrder(userId, timeoutMs) {
+    return fetch(`${API_BASE_URL}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({ product_id: PRODUCT_ID, quantity: 1, user_id: userId }),
+        signal: AbortSignal.timeout(timeoutMs),
+    });
+}
+
+// Wait until the worker has written every accepted order to PostgreSQL.
+async function waitForSettlement(since, expected, timeoutMs = 30000) {
+    const deadline = Date.now() + timeoutMs;
+    let stats = null;
+    while (Date.now() < deadline) {
+        const res = await fetch(`${API_BASE_URL}/api/products/${PRODUCT_ID}/stats?since=${encodeURIComponent(since)}`);
+        stats = await res.json();
+        if (stats.confirmed_orders + stats.rejected_orders >= expected) return stats;
+        await sleep(300);
+    }
+    return stats;
+}
+
+function showExplanation(successes, soldOuts, errors, duration, initialStock, requestedBuyers, dbStats) {
     explanationPanel.classList.remove('hidden');
 
     // Non-technical explanation generation
@@ -60,12 +85,16 @@ function showExplanation(successes, soldOuts, errors, duration, initialStock, re
         text += `(Note: There were ${errors} unexpected errors, usually meaning the server was turned off or overloaded). `;
     }
 
-    // The punchline for the recruiter
-    const oversold = successes > initialStock;
+    // The punchline: judged on what PostgreSQL actually recorded, not on HTTP responses.
+    const confirmed = dbStats ? dbStats.confirmed_units : successes;
+    if (dbStats) {
+        text += `<br><br><strong>Database check:</strong> <strong>${formatNum(confirmed)}</strong> orders confirmed in PostgreSQL, remaining stock <strong>${formatNum(dbStats.stock_db)}</strong>.`;
+    }
+    const oversold = confirmed > initialStock;
     if (oversold) {
-        text += `<br><br><strong style="color:var(--danger)">⚠️ SYSTEM FAILURE:</strong> We oversold by ${successes - initialStock} items! The concurrency lock failed.`;
+        text += `<br><br><strong style="color:var(--danger)">SYSTEM FAILURE:</strong> We oversold by ${successes - initialStock} items! The concurrency lock failed.`;
     } else {
-        text += `<br><br><strong style="color:var(--success)">✅ MISSION ACCOMPLISHED:</strong> Notice how the system didn't sell a single unit more than what was available? By using <span class="highlight">Redis</span> and <span class="highlight">Pessimistic Locking</span>, we completely prevented the "Overselling" problem that ruins flash sales!`;
+        text += `<br><br><strong style="color:var(--success)">MISSION ACCOMPLISHED:</strong> Notice how the system didn't sell a single unit more than what was available? By using <span class="highlight">Redis</span> and <span class="highlight">Pessimistic Locking</span>, we completely prevented the "Overselling" problem that ruins flash sales!`;
     }
 
     explanationText.innerHTML = text;
@@ -110,20 +139,33 @@ async function buyProduct() {
 
     try {
         const startTime = performance.now();
-        const res = await fetch(`${API_BASE_URL}/buy/${PRODUCT_ID}`, { method: 'POST', signal: AbortSignal.timeout(5000) });
+        const res = await placeOrder(`web-${crypto.randomUUID().slice(0, 8)}`, 5000);
         const data = await res.json();
         const latency = Math.round(performance.now() - startTime);
 
-        if (res.ok || res.status === 202) {
-            logDetail(`Order Processed! Server: ${data.message} (${latency}ms)`, 'success');
+        if (res.status === 202) {
+            logDetail(`Order accepted (${latency}ms). Waiting for confirmation...`, 'success');
+            trackOrder(data.order_id);
         } else {
-            logDetail(`Rejected: ${data.message || data.error} (${latency}ms)`, 'error');
+            logDetail(`Rejected: ${data.message || data.code} (${latency}ms)`, 'error');
         }
     } catch (err) {
         logDetail(`Error: ${err.message}`, 'error');
     } finally {
         await fetchStock();
     }
+}
+
+async function trackOrder(orderId) {
+    for (let i = 0; i < 20; i++) {
+        await sleep(250);
+        const res = await fetch(`${API_BASE_URL}/api/orders/${orderId}`);
+        if (!res.ok) continue;
+        const order = await res.json();
+        if (order.status === 'CONFIRMED') return logDetail(`Order ${orderId.slice(0, 8)} CONFIRMED in database`, 'success');
+        if (order.status === 'REJECTED') return logDetail(`Order ${orderId.slice(0, 8)} REJECTED (${order.reason})`, 'error');
+    }
+    logDetail(`Order ${orderId.slice(0, 8)} still processing...`, 'info');
 }
 
 async function simulateTraffic() {
@@ -136,12 +178,15 @@ async function simulateTraffic() {
 
     // 1. Set the initial stock 
     logDetail(`Initializing database and cache stock to ${initialStock}...`, 'info');
+    let saleStartedAt;
     try {
-        await fetch(`${API_BASE_URL}/api/stock/${PRODUCT_ID}`, {
+        const setup = await fetch(`${API_BASE_URL}/api/stock/${PRODUCT_ID}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ stock: initialStock })
         });
+        if (!setup.ok) throw new Error(`HTTP ${setup.status}`);
+        saleStartedAt = (await setup.json()).sale_started_at;
         await fetchStock(); // Refresh UI instantly
     } catch (err) {
         logDetail(`Failed to setup backend stock: ${err.message}`, 'error');
@@ -160,7 +205,7 @@ async function simulateTraffic() {
 
     for (let i = 0; i < numRequests; i++) {
         promises.push(
-            fetch(`${API_BASE_URL}/buy/${PRODUCT_ID}`, { method: 'POST', signal: AbortSignal.timeout(10000) })
+            placeOrder(`sim-${i}`, 10000)
                 .then(async r => {
                     const text = await r.text();
                     try {
@@ -185,7 +230,7 @@ async function simulateTraffic() {
         if (res.status === 'fulfilled') {
             const { status, data } = res.value;
             if (status === 202 || status === 200) successes++;
-            else if (status === 400) outOfStocks++;
+            else if (status === 409) outOfStocks++;
             else errors++;
         } else {
             errors++;
@@ -196,8 +241,14 @@ async function simulateTraffic() {
     logDetail(`Simulation finished in ${duration}ms!`, 'info');
     logDetail(`Captured: ${successes} Success, ${outOfStocks} Sold Out, ${errors} Errors`, 'success');
 
+    logDetail(`Waiting for the worker to settle ${successes} orders in PostgreSQL...`, 'info');
+    const dbStats = await waitForSettlement(saleStartedAt, successes);
+    if (dbStats) {
+        logDetail(`Database: ${dbStats.confirmed_units} confirmed, stock ${dbStats.stock_db}`, 'success');
+    }
+
     // Show non-tech explanation
-    showExplanation(successes, outOfStocks, errors, duration, initialStock, numRequests);
+    showExplanation(successes, outOfStocks, errors, duration, initialStock, numRequests, dbStats);
 
     // Restart polling
     pollingInterval = setInterval(fetchStock, 1000);

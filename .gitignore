@@ -1,6 +1,17 @@
-node_modules
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local config / secrets
 .env
-phase0.txt
-interview_prep/
+.env.bench
+
+# Tools & leftovers
+node_modules
 k6
 k6.tar.gz
+target/
+phase0.txt
+interview_prep/
